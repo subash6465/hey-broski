@@ -2,7 +2,7 @@
 
 Hey Broski is a local-first personal admin copilot. First-time setup collects a local profile, connects at least one read-only Gmail or Outlook mailbox, and lets the owner choose an import window and sync interval before entering the workspace. Content answers require a local Ollama chat model; exact latest-mail answers use indexed metadata.
 
-See [local deployment and security](docs/security-and-operations.md) for the trust boundary, architecture, and recovery procedure.
+[Features](#what-works-today) · [Windows setup](#run-locally-on-windows-no-docker) · [Docker setup](#run-in-github-codespaces-docker-compose) · [Development checks](#development-checks) · [Architecture](#architecture) · [Local deployment and security](docs/security-and-operations.md) · [Web guide](apps/web/README.md) · [API guide](apps/api/README.md)
 
 ## What works today
 
@@ -23,7 +23,7 @@ Calendar sync and live n8n workflow execution remain planned. Imported mail can 
 
 ## First-time setup and connected mail
 
-Run the API and web app on your own computer using the instructions below, then open `http://localhost:3000`. Setup runs in three steps: profile, mail connection, and import/sync choices. The time zone is read from the browser's machine settings; it is not requested as a preference. Existing profiles are asked for a birth date and separate country code because those cannot be derived reliably from the old age and phone fields. A successfully verified Gmail or Outlook account and a completed first import are required to enter the workspace. Setup shows import progress and retry; the Accounts view shows later syncs, errors, manual sync, disconnect, and a way to change settings.
+Run the API and web app on your own computer using the instructions below, then open `http://localhost:3000`. Setup runs in three steps: profile, mail connection, and import and sync choices. The browser supplies the time zone. Older profiles may still need a birth date and separate country code. The workspace opens after a mailbox is verified and sync preferences are saved for each connected account. The first import continues in the background. Accounts shows progress, errors, manual sync, pause, cancel, delete and disconnect controls.
 
 The Gmail card walks the owner through Google Cloud Console setup, from creating a project to downloading a **Desktop app** OAuth client JSON. Import that JSON in the card. Hey Broski then opens Google sign-in and verifies `gmail.readonly` with a profile and one-message list request. The JSON is not a mailbox password or an access token. Check Google's current [Gmail API quota and billing terms](https://developers.google.com/workspace/gmail/api/reference/quota) for your project. Some accounts show only billing accounts on the New Project screen; do not create a billed project merely to follow this guide. The card includes a Cloud Shell route to try creating a project without specifying billing. Verify that the new project has no linked billing account and stop if enabling Gmail API requires one. An external Google app left in Testing can issue refresh tokens that expire after seven days for Gmail access; reconnect when prompted, or review Google's publishing rules for personal use.
 
@@ -124,26 +124,19 @@ For either setup, ask `What needs my attention this week?` after the model is re
 From PowerShell at the repository root:
 
 ```powershell
+.\.venv\Scripts\python.exe -m pip check
 .\.venv\Scripts\python.exe -m pytest apps/api/tests
+npm --prefix apps/web run lint
 npm --prefix apps/web run build
 ```
 
+Run fixture tests with local data and inference disabled. Set `HEYBROSKI_DATA_DIR` to a test directory and `HEYBROSKI_USE_OLLAMA=false`. Tests that need model or mailbox responses mock the service. Check deployment liveness with `/api/live`. `/api/health` additionally inspects Ollama when inference is enabled.
+
 ## Architecture
 
-```text
-Browser / Next.js
-        │ relative /api proxy
-        ▼
-FastAPI routes ── Assistant service ── Ollama (required for chat)
-        │                 │
-        └──── SQLite repository ── local documents
-                    │
-              immutable audit events
-```
+The browser calls FastAPI through the Next.js `/api` proxy. The proxy streams chat events back to the browser. The [API module map](apps/api/README.md) and [data-flow diagram](docs/security-and-operations.md) show how read-only OAuth and sync feed the SQLite mail index, optional LanceDB embeddings, source retrieval, Ollama chat and local reminder approval.
 
-The API is separated into configuration, validation schemas, the assistant/domain service, and a SQLite repository. This keeps the MVP small while leaving clear boundaries for connector and vector-index implementations.
-
-Data defaults to `.hey-broski/` locally and `/data/heybroski` in Docker. The Docker named volume persists it across restarts.
+Data defaults to `.hey-broski/` locally and `/data/heybroski` in Docker. The Docker named volume persists the database, vector index and credential vault across restarts. Audit records live with application data and related records may be removed when deleting conversations or documents.
 
 ## Safety model
 
@@ -164,13 +157,17 @@ Important variables are documented in `.env.example`:
 | --- | --- | --- |
 | `HEYBROSKI_DEMO_MODE` | `true` | Enables bundled evaluation data |
 | `HEYBROSKI_DATA_DIR` | `./.hey-broski` | Local SQLite/data directory |
-| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Native Ollama endpoint; Compose overrides it in the API container |
+| `HEYBROSKI_DATABASE_PATH` | `<data directory>/heybroski.db` | Optional SQLite-only path override. It does not move the vault or vector index. |
+| `HEYBROSKI_USE_OLLAMA` | `true` | Enable content generation using the local model. Indexed metadata answers can still work without inference. |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Native Ollama endpoint. The example uses IPv4 and Compose overrides it inside the API container. |
 | `HEYBROSKI_CHAT_MODEL` | `qwen3:4b-instruct` | Local direct-answer chat model |
 | `HEYBROSKI_EMBEDDING_MODEL` | `qwen3-embedding:0.6b` | Local model for mail semantic indexing; FTS works while it is unavailable |
 | `OLLAMA_NUM_CTX` | `8192` | Context window requested for chat |
-| `OLLAMA_TIMEOUT_SECONDS` | `120` | Model idle read timeout for streaming chat |
+| `OLLAMA_TIMEOUT_SECONDS` | `120` | Model idle read timeout for streaming chat. The sample Compose configuration supplies 45 seconds if unset. |
 | `OLLAMA_NUM_PREDICT` | `768` | Maximum generated tokens per answer |
-| `API_BASE_URL` | `http://127.0.0.1:8000` | Native web proxy target; Compose overrides it in the web container |
+| `API_BASE_URL` | `http://127.0.0.1:8000` | Web proxy target. Compose sets the higher-priority `API_INTERNAL_BASE_URL`. `NEXT_PUBLIC_API_BASE_URL=/api` selects the usual same-origin browser path. |
+| `HEYBROSKI_WEB_BASE_URL`, `HEYBROSKI_API_ALLOWED_HOSTS` | `http://localhost:3000`, empty | Exact preview origin and optional extra FastAPI hostnames. Keep external previews private. |
+| `GOOGLE_REDIRECT_URI`, `MICROSOFT_REDIRECT_URI` | Local API callback URLs | They must match the corresponding OAuth application. `MICROSOFT_CLIENT_ID` is an optional replacement for importing a public app ID in setup. |
 
 ## API surface
 
@@ -179,7 +176,8 @@ Important variables are documented in `.env.example`:
 - `POST /api/accounts/{gmail|outlook}/start`, `GET /api/accounts/{gmail|outlook}/callback`
 - `GET /api/accounts`, `DELETE /api/accounts/{id}`
 - `PUT /api/accounts/{id}/sync-preferences`, `GET/POST /api/accounts/{id}/sync`
-- `GET /api/health`
+- `POST /api/accounts/{id}/sync/pause`, `POST /api/accounts/{id}/sync/cancel`, `DELETE /api/accounts/{id}/mail-data`
+- `GET /api/live`, `GET /api/health`
 - `POST/GET /api/chat/sessions`
 - `POST /api/chat/sessions/{id}/messages`
 - `GET /api/chat/sessions/{id}/messages` (saved conversation)
@@ -192,7 +190,7 @@ Important variables are documented in `.env.example`:
 - `DELETE /api/documents/{id}` (permanently delete a document and its search index)
 - `GET /api/audit`
 
-Interactive request and response schemas are at `/docs`.
+Interactive request and response schemas are at [the local FastAPI address](http://localhost:8000/docs).
 
 ## Roadmap
 

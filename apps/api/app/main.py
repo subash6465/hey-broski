@@ -20,7 +20,7 @@ from .assistant import AssistantService, ModelResponseError
 from .connectors import ConnectorService, ConnectionError
 from .config import settings
 from .credential_vault import CredentialVault
-from .mail_sync import MailSync
+from .mail_sync import MailSync, MailSyncBusy
 from .mail_vectors import MailVectorIndex
 from .repository import Repository
 from .schemas import ActionCard, ChatRequest, ChatResponse, DecisionRequest, DocumentRecord, OwnerProfileInput, GmailClientInput, OutlookClientInput, SyncPreferencesInput
@@ -80,6 +80,11 @@ async def protect_local_api(request: Request, call_next):
     response.headers["Cache-Control"] = "no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
     return response
+
+
+@app.exception_handler(MailSyncBusy)
+async def mailbox_busy(_: Request, error: MailSyncBusy) -> JSONResponse:
+    return JSONResponse({"detail": str(error)}, status_code=409)
 
 
 @app.get("/api/onboarding")
@@ -146,12 +151,11 @@ async def connection_callback(provider: str, state: str = "", code: str = "", er
 async def disconnect_account(account_id: str) -> Response:
     if not repository.get_account(account_id):
         raise HTTPException(404, "Account not found")
-    if account_id in mail_sync._running:
-        raise HTTPException(409, "Wait for the current import to finish before disconnecting")
-    async with assistant.mail_vectors.lock:
-        await asyncio.to_thread(assistant.mail_vectors.remove_account, account_id)
-        vault.delete(f"account:{account_id}")
-        repository.delete_account(account_id)
+    with mail_sync.maintenance(account_id):
+        async with assistant.mail_vectors.lock:
+            await asyncio.to_thread(assistant.mail_vectors.remove_account, account_id)
+            vault.delete(f"account:{account_id}")
+            repository.delete_account(account_id)
     return Response(status_code=204)
 
 
@@ -163,9 +167,10 @@ async def pause_sync(account_id: str) -> dict[str, str]:
     processing_only = job and job["status"] == "complete" and repository.mail_pipeline_counts(account_id, settings.embedding_model)["pending_embedding_chunks"] > 0
     if not job or job["status"] != "running" and not processing_only:
         raise HTTPException(409, "No active import or processing to pause")
-    await mail_sync.stop(account_id, "paused_processing" if processing_only else "paused")
-    async with assistant.mail_vectors.lock:
-        pass
+    with mail_sync.maintenance(account_id, allow_running=True):
+        await mail_sync.stop(account_id, "paused_processing" if processing_only else "paused")
+        async with assistant.mail_vectors.lock:
+            pass
     return {"status": "paused"}
 
 
@@ -177,9 +182,10 @@ async def cancel_sync(account_id: str) -> dict[str, str]:
     processing_only = job and job["status"] in {"complete", "paused_processing"} and repository.mail_pipeline_counts(account_id, settings.embedding_model)["pending_embedding_chunks"] > 0
     if not job or job["status"] not in {"running", "paused", "failed"} and not processing_only:
         raise HTTPException(409, "No active sync to cancel")
-    await mail_sync.stop(account_id, "canceled")
-    async with assistant.mail_vectors.lock:
-        pass
+    with mail_sync.maintenance(account_id, allow_running=True):
+        await mail_sync.stop(account_id, "canceled")
+        async with assistant.mail_vectors.lock:
+            pass
     return {"status": "canceled"}
 
 
@@ -187,12 +193,13 @@ async def cancel_sync(account_id: str) -> dict[str, str]:
 async def delete_imported_mail(account_id: str) -> Response:
     if not repository.get_account(account_id):
         raise HTTPException(404, "Account not found")
-    await mail_sync.stop(account_id, "canceled")
-    async with assistant.mail_vectors.lock:
-        await asyncio.to_thread(assistant.mail_vectors.remove_account, account_id)
-        repository.reset_sync_job(account_id, purge_mail_conversations=True)
-        repository.start_sync_job(account_id)
-        repository.set_sync_control(account_id, "canceled")
+    with mail_sync.maintenance(account_id, allow_running=True):
+        await mail_sync.stop(account_id, "canceled")
+        async with assistant.mail_vectors.lock:
+            await asyncio.to_thread(assistant.mail_vectors.remove_account, account_id)
+            repository.reset_sync_job(account_id, purge_mail_conversations=True)
+            repository.start_sync_job(account_id)
+            repository.set_sync_control(account_id, "canceled")
     return Response(status_code=204)
 
 
@@ -204,13 +211,13 @@ async def save_sync_preferences(account_id: str, preferences: SyncPreferencesInp
     changed = not previous or any((previous[key] != value for key, value in {
         "history_months": preferences.history_months, "interval_hours": preferences.interval_hours,
         "include_sent": int(preferences.include_sent)}.items()))
-    if changed and account_id in mail_sync._running:
-        raise HTTPException(409, "Wait for the current import to finish before changing sync settings")
-    result = repository.save_sync_preferences(account_id, preferences.history_months, preferences.interval_hours, preferences.include_sent)
+    with mail_sync.maintenance(account_id, allow_running=not changed):
+        result = repository.save_sync_preferences(account_id, preferences.history_months, preferences.interval_hours, preferences.include_sent)
+        if changed:
+            async with assistant.mail_vectors.lock:
+                await asyncio.to_thread(assistant.mail_vectors.remove_account, account_id)
+                repository.reset_sync_job(account_id)
     if changed:
-        async with assistant.mail_vectors.lock:
-            await asyncio.to_thread(assistant.mail_vectors.remove_account, account_id)
-            repository.reset_sync_job(account_id)
         mail_sync.schedule(account_id)
     return result
 
@@ -229,6 +236,7 @@ async def start_sync(account_id: str) -> dict[str, str]:
         raise HTTPException(404, "Account not found")
     if not repository.get_sync_preferences(account_id):
         raise HTTPException(409, "Choose import and sync settings first")
+    mail_sync.ensure_available(account_id)
     job = repository.get_sync_job(account_id)
     if job and job["status"] == "paused_processing":
         repository.set_sync_control(account_id, "complete")
@@ -429,6 +437,12 @@ async def delete_document(document_id: str) -> Response:
     return Response(status_code=204)
 
 
+def extract_pdf_text(payload: bytes) -> str:
+    from pypdf import PdfReader
+
+    return "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(payload)).pages)
+
+
 @app.post("/api/documents", response_model=DocumentRecord, status_code=201)
 async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
     max_bytes = 10 * 1024 * 1024
@@ -440,9 +454,7 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
     content_type = file.content_type or "application/octet-stream"
     try:
         if content_type == "application/pdf" or (file.filename or "").lower().endswith(".pdf"):
-            from pypdf import PdfReader
-
-            text = "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(payload)).pages)
+            text = await asyncio.to_thread(extract_pdf_text, payload)
         elif content_type.startswith("text/") or (file.filename or "").lower().endswith((".md", ".txt", ".csv")):
             text = payload.decode("utf-8", errors="replace")
         else:

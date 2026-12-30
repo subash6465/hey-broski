@@ -8,6 +8,7 @@ import hashlib
 import json
 import random
 import re
+from contextlib import contextmanager
 from time import monotonic
 from datetime import datetime, timedelta, timezone, time
 from html import unescape
@@ -36,17 +37,37 @@ class GmailRequestError(RuntimeError):
         super().__init__(f"Gmail returned {status}{f' ({reason})' if reason else ''}: {message}")
 
 
+class MailSyncBusy(RuntimeError):
+    pass
+
+
 class MailSync:
     def __init__(self, repository: Repository, connectors: ConnectorService) -> None:
         self.repository = repository
         self.connectors = connectors
         self._running: set[str] = set()
         self._tasks: dict[str, asyncio.Task] = {}
+        self._maintenance: set[str] = set()
         self._gmail_pace_lock = asyncio.Lock()
         self._next_gmail_detail_at = 0.0
 
+    def ensure_available(self, account_id: str) -> None:
+        if account_id in self._maintenance:
+            raise MailSyncBusy("Another mailbox operation is in progress. Try again shortly.")
+
+    @contextmanager
+    def maintenance(self, account_id: str, *, allow_running: bool = False):
+        self.ensure_available(account_id)
+        if not allow_running and account_id in self._tasks:
+            raise MailSyncBusy("Wait for the current import to finish before changing this mailbox.")
+        self._maintenance.add(account_id)
+        try:
+            yield
+        finally:
+            self._maintenance.remove(account_id)
+
     def schedule(self, account_id: str, manual: bool = False) -> None:
-        if account_id in self._tasks:
+        if account_id in self._tasks or account_id in self._maintenance:
             return
         task = asyncio.create_task(self.run(account_id, manual=manual))
         self._tasks[account_id] = task
@@ -148,7 +169,7 @@ class MailSync:
             self.repository.clear_sync_manifest(account_id)
 
     async def run(self, account_id: str, manual: bool = False) -> None:
-        if account_id in self._running:
+        if account_id in self._running or account_id in self._maintenance:
             return
         account = self.repository.get_account(account_id)
         preferences = self.repository.get_sync_preferences(account_id)
@@ -160,8 +181,6 @@ class MailSync:
         if previous and previous["page_token"] and previous["page_token"].startswith("{") and account["provider"] == "gmail":
             self.repository.restart_legacy_sync_discovery(account_id)
             previous = self.repository.get_sync_job(account_id)
-        self._running.add(account_id)
-        self._tasks[account_id] = asyncio.current_task()
         backfill = account["provider"] == "gmail" and self.repository.needs_gmail_backfill(account_id)
         resuming = bool(previous and previous["status"] in {"running", "failed", "paused"})
         cursor = previous["page_token"] if resuming else None
@@ -174,8 +193,10 @@ class MailSync:
             cutoff = (datetime.fromisoformat(last_covered).astimezone(timezone.utc) - timedelta(minutes=5)
                       if last_covered else months_ago(preferences["history_months"]))
             cutoff_at = cutoff.isoformat()
-        self.repository.start_sync_job(account_id, cutoff_at)
+        self._running.add(account_id)
+        self._tasks[account_id] = asyncio.current_task()
         try:
+            self.repository.start_sync_job(account_id, cutoff_at)
             token = await self.connectors.access_token(account)
             if account["provider"] == "gmail":
                 if backfill:

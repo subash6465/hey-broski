@@ -13,6 +13,8 @@ if (existsSync(resolve(repoRoot, '.env'))) {
 const nextConfig = {
   reactStrictMode: true,
   output: 'standalone',
+  // The UI does not use next/image. Keep the unused optimizer endpoint off.
+  images: { unoptimized: true },
 }
 
 module.exports = nextConfig

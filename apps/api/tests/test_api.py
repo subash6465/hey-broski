@@ -1,12 +1,16 @@
+import asyncio
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from app import main
 from app.assistant import AssistantService
 from app.mail_index import normalize_gmail_message
+from app.mail_sync import MailSync
 from app.repository import Repository
 
 
@@ -50,6 +54,75 @@ def test_delete_imported_mail_keeps_connection_and_removes_local_data(tmp_path: 
     assert repository.list_messages(session_id) == []
     assert repository.get_sync_job(account["id"])["status"] == "canceled"
     assert removed == [account["id"]]
+
+
+@pytest.mark.asyncio
+async def test_manual_and_scheduled_imports_wait_for_mail_purge(tmp_path: Path, monkeypatch) -> None:
+    repository = Repository(tmp_path / "api.db")
+    repository.initialize()
+    account = repository.upsert_account("gmail", "owner@example.test", "Owner")
+    account_id = account["id"]
+    repository.save_sync_preferences(account_id, 12, 24, True)
+    service = MailSync(repository, Mock())
+    import_account = AsyncMock()
+    monkeypatch.setattr(service, "run", import_account)
+    monkeypatch.setattr(main, "repository", repository)
+    monkeypatch.setattr(main, "assistant", AssistantService(repository, main.settings))
+    monkeypatch.setattr(main, "mail_sync", service)
+    monkeypatch.setattr(main.assistant.mail_vectors, "remove_account", Mock())
+    started, proceed = asyncio.Event(), asyncio.Event()
+    stop = service.stop
+
+    async def pause_at_purge(account_id, status):
+        started.set()
+        await proceed.wait()
+        await stop(account_id, status)
+
+    monkeypatch.setattr(service, "stop", pause_at_purge)
+    path = f"/api/accounts/{account_id}"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://localhost:8000") as client:
+        purge = asyncio.create_task(client.delete(f"{path}/mail-data"))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            assert (await client.post(f"{path}/sync")).status_code == 409
+            assert (await client.delete(path)).status_code == 409
+            service.schedule(account_id)
+            await asyncio.sleep(0)
+            import_account.assert_not_awaited()
+        finally:
+            proceed.set()
+            assert (await asyncio.wait_for(purge, timeout=3)).status_code == 204
+
+        assert repository.get_sync_job(account_id)["status"] == "canceled"
+        assert (await client.post(f"{path}/sync")).status_code == 200
+        await asyncio.sleep(0)
+        import_account.assert_awaited_once_with(account_id, manual=True)
+
+
+@pytest.mark.asyncio
+async def test_slow_pdf_extraction_does_not_block_liveness(tmp_path: Path, monkeypatch) -> None:
+    from threading import Event
+
+    repository = Repository(tmp_path / "api.db")
+    repository.initialize()
+    monkeypatch.setattr(main, "repository", repository)
+    started, proceed = Event(), Event()
+
+    def extract(payload):
+        assert payload == b"fixture"
+        started.set()
+        assert proceed.wait(timeout=4), "API did not respond while PDF extraction was running"
+        return "A synthetic document for the test."
+
+    monkeypatch.setattr(main, "extract_pdf_text", extract)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://localhost:8000") as client:
+        upload = asyncio.create_task(client.post("/api/documents", files={"file": ("fixture.pdf", b"fixture", "application/pdf")}))
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            assert (await client.get("/api/live")).status_code == 200
+        finally:
+            proceed.set()
+        assert (await asyncio.wait_for(upload, timeout=3)).status_code == 201
 
 
 def test_processing_can_pause_and_resume_after_import(tmp_path: Path) -> None:
