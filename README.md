@@ -2,6 +2,8 @@
 
 Hey Broski is a local-first personal admin copilot. First-time setup collects a local profile, connects at least one read-only Gmail or Outlook mailbox, and lets the owner choose an import window and sync interval before entering the workspace. Content answers require a local Ollama chat model; exact latest-mail answers use indexed metadata.
 
+See [local deployment and security](docs/security-and-operations.md) for the trust boundary, architecture, and recovery procedure.
+
 ## What works today
 
 - Grounded chat over imported mail and uploaded documents; legacy demo fixtures remain for API tests but are not used once an account is connected
@@ -72,7 +74,7 @@ Install [Python 3.11+](https://www.python.org/downloads/), [Node.js 20.9+](https
 4. Start the API in one PowerShell window, from the repository root:
 
    ```powershell
-   .\.venv\Scripts\python.exe -m uvicorn apps.api.app.main:app --reload --host 127.0.0.1 --port 8000
+   .\.venv\Scripts\python.exe -m uvicorn apps.api.app.main:app --reload --host 127.0.0.1 --port 8000 --no-access-log
    ```
 
 5. Start the web app in a second PowerShell window, also from the repository root:
@@ -101,7 +103,7 @@ docker compose up -d --build
 docker compose logs -f ollama-model
 ```
 
-If you already have `.env`, do not copy over it; update `HEYBROSKI_CHAT_MODEL=qwen3:4b-instruct` and `OLLAMA_NUM_PREDICT=768`, then use `docker compose up -d --build`. The `ollama-model` service downloads the configured model on its first start. Exit the log view with Ctrl+C; the containers keep running. Forward port 3000 in Codespaces and open the forwarded web URL. Port 8000 serves the API and port 5678 serves n8n. First-time mailbox connection currently requires a browser on the same computer as the API, so a fresh Codespace cannot complete onboarding without a supported remote OAuth callback implementation.
+If you already have `.env`, update `HEYBROSKI_CHAT_MODEL=qwen3:4b-instruct` and `OLLAMA_NUM_PREDICT=768` as needed. For Codespaces, forward port 3000 privately and set `HEYBROSKI_WEB_BASE_URL` to the exact forwarded HTTPS origin, then run `docker compose up -d` again. Keep the API and n8n ports private. The `ollama-model` service downloads the configured model on its first start. Exit the log view with Ctrl+C. First-time mailbox connection requires a browser on the same computer as the API, so a fresh Codespace needs a supported remote OAuth callback implementation to complete real onboarding.
 
 Compose overrides the native URLs in `.env` inside its containers: web reaches the API through `host.docker.internal:8000`, and the API reaches Ollama through `host.docker.internal:11434`. Do not change `.env` back and forth between local Windows and Codespaces. This host-gateway routing also handles Codespaces environments where sibling-container bridge traffic is filtered.
 

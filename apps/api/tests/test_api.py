@@ -10,6 +10,20 @@ from app.mail_index import normalize_gmail_message
 from app.repository import Repository
 
 
+def test_api_restricts_browser_origins_hosts_and_caching() -> None:
+    client = TestClient(main.app, base_url="http://localhost:8000")
+    local = client.get("/api/live", headers={"Origin": "http://localhost:3000"})
+    assert local.status_code == 200
+    assert local.headers["access-control-allow-origin"] == "http://localhost:3000"
+    assert local.headers["cache-control"] == "no-store"
+    assert local.headers["referrer-policy"] == "no-referrer"
+    foreign = "https://unrelated-3000.app.github.dev"
+    assert "access-control-allow-origin" not in client.get("/api/live", headers={"Origin": foreign}).headers
+    assert client.put("/api/profile", headers={"Origin": foreign}, json={}).status_code == 403
+    assert client.put("/api/profile", headers={"Sec-Fetch-Site": "cross-site"}, json={}).status_code == 403
+    assert client.get("/api/live", headers={"Host": "untrusted.example"}).status_code == 400
+
+
 def test_delete_imported_mail_keeps_connection_and_removes_local_data(tmp_path: Path, monkeypatch) -> None:
     repository = Repository(tmp_path / "api.db")
     main.repository = repository
@@ -17,7 +31,7 @@ def test_delete_imported_mail_keeps_connection_and_removes_local_data(tmp_path: 
     removed = []
     monkeypatch.setattr(main.assistant.mail_vectors, "remove_account", lambda account_id: removed.append(account_id))
 
-    with TestClient(main.app) as client:
+    with TestClient(main.app, base_url="http://localhost:8000") as client:
         account = repository.upsert_account("gmail", "owner@example.com", "Owner")
         repository.save_sync_preferences(account["id"], 12, 24, True)
         repository.upsert_mail_message(normalize_gmail_message({"id": "m1", "threadId": "t1", "internalDate": "1790870400000",
@@ -43,7 +57,7 @@ def test_processing_can_pause_and_resume_after_import(tmp_path: Path) -> None:
     main.repository = repository
     main.assistant = AssistantService(repository, main.settings)
 
-    with TestClient(main.app) as client:
+    with TestClient(main.app, base_url="http://localhost:8000") as client:
         account = repository.upsert_account("gmail", "owner@example.com", "Owner")
         repository.save_sync_preferences(account["id"], 12, 24, True)
         repository.upsert_mail_message(normalize_gmail_message({"id": "m1", "threadId": "t1", "internalDate": "1790870400000",
@@ -77,7 +91,7 @@ def test_direct_chat_response_and_stream_accept_answer_origin(tmp_path: Path, mo
 
     monkeypatch.setattr(main.assistant, "answer", direct_answer)
     monkeypatch.setattr(main.assistant, "stream_answer", streamed_answer)
-    with TestClient(main.app) as client:
+    with TestClient(main.app, base_url="http://localhost:8000") as client:
         session_id = client.post("/api/chat/sessions").json()["session_id"]
         direct = client.post(f"/api/chat/sessions/{session_id}/messages", json={"message": "Latest mail?"})
         stream = client.post(f"/api/chat/sessions/{session_id}/messages/stream", json={"message": "Latest mail?"})
@@ -99,7 +113,7 @@ def test_model_chat_approval_and_audit(tmp_path: Path, monkeypatch) -> None:
 
     monkeypatch.setattr(main.assistant, "answer", model_answer)
 
-    with TestClient(main.app) as client:
+    with TestClient(main.app, base_url="http://localhost:8000") as client:
         assert client.get("/api/live").json() == {"status": "ok"}
         session = client.post("/api/chat/sessions").json()
         response = client.post(
@@ -127,7 +141,7 @@ def test_text_document_upload(tmp_path: Path) -> None:
     main.repository = repository
     main.assistant = AssistantService(repository, main.settings)
 
-    with TestClient(main.app) as client:
+    with TestClient(main.app, base_url="http://localhost:8000") as client:
         response = client.post(
             "/api/documents",
             files={"file": ("renewal.txt", b"Insurance renewal is due on 15 October 2026.", "text/plain")},
@@ -148,7 +162,7 @@ def test_streamed_chat_is_saved_and_reopened_as_history(tmp_path: Path, monkeypa
         yield {"type": "complete", "content": "The uploaded policy renews in October. [Source 1]"}
 
     monkeypatch.setattr(main.assistant, "stream_answer", streamed_answer)
-    with TestClient(main.app) as client:
+    with TestClient(main.app, base_url="http://localhost:8000") as client:
         document = client.post("/api/documents", files={"file": ("policy.txt", b"The uploaded policy renews in October 2026.", "text/plain")}).json()
         session_id = client.post("/api/chat/sessions").json()["session_id"]
         response = client.post(f"/api/chat/sessions/{session_id}/messages/stream", json={"message": "When does policy.txt renew?"})
@@ -175,7 +189,7 @@ def test_failed_stream_does_not_save_partial_turn(tmp_path: Path, monkeypatch) -
         raise main.ModelResponseError("The model stopped responding.", 504)
 
     monkeypatch.setattr(main.assistant, "stream_answer", failed_answer)
-    with TestClient(main.app) as client:
+    with TestClient(main.app, base_url="http://localhost:8000") as client:
         session_id = client.post("/api/chat/sessions").json()["session_id"]
         response = client.post(f"/api/chat/sessions/{session_id}/messages/stream", json={"message": "What is due?"})
         events = [json.loads(line) for line in response.text.splitlines()]
@@ -190,7 +204,7 @@ def test_delete_conversation_and_document_endpoints(tmp_path: Path) -> None:
     main.repository = repository
     main.assistant = AssistantService(repository, main.settings)
 
-    with TestClient(main.app) as client:
+    with TestClient(main.app, base_url="http://localhost:8000") as client:
         session_id = client.post("/api/chat/sessions").json()["session_id"]
         repository.add_turn(session_id, "Question", "Answer", {}, 1)
         document = client.post("/api/documents", files={"file": ("secret.txt", b"The project code is ORCHID-42.", "text/plain")}).json()

@@ -227,7 +227,7 @@ def test_chat_api_persists_sources_opened_by_agent(tmp_path: Path, monkeypatch, 
 
     original = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original(transport=httpx.MockTransport(respond), **kwargs))
-    with TestClient(main.app) as client:
+    with TestClient(main.app, base_url="http://localhost:8000") as client:
         session_id = client.post("/api/chat/sessions").json()["session_id"]
         response = client.post(f"/api/chat/sessions/{session_id}/messages{'/stream' if stream else ''}",
             json={"message": "Summarize the draft thread"})

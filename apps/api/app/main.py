@@ -14,6 +14,7 @@ import httpx
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile, status, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse, RedirectResponse, JSONResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .assistant import AssistantService, ModelResponseError
 from .connectors import ConnectorService, ConnectionError
@@ -51,24 +52,34 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Hey Broski API", version="0.2.0", lifespan=lifespan)
+web_base = os.getenv("HEYBROSKI_WEB_BASE_URL", "http://localhost:3000").strip().rstrip("/")
+web_origins = {"http://localhost:3000", "http://127.0.0.1:3000", web_base}
+api_hosts = ["localhost", "127.0.0.1", "host.docker.internal"]
+api_hosts += [host.strip() for host in os.getenv("HEYBROSKI_API_ALLOWED_HOSTS", "").split(",") if host.strip()]
+if any("*" in host for host in api_hosts):
+    raise ValueError("HEYBROSKI_API_ALLOWED_HOSTS accepts exact hostnames only")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
-    allow_origin_regex=r"https://.*\.(app\.github\.dev|githubpreview\.dev)",
-    allow_credentials=True,
+    allow_origins=sorted(web_origins),
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=api_hosts, www_redirect=False)
 
 
 @app.middleware("http")
-async def reject_foreign_browser_writes(request: Request, call_next):
+async def protect_local_api(request: Request, call_next):
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
         origin = request.headers.get("origin")
-        allowed = {"http://localhost:3000", "http://127.0.0.1:3000", os.getenv("HEYBROSKI_WEB_BASE_URL", "http://localhost:3000").rstrip("/")}
-        if origin and origin not in allowed:
-            return JSONResponse({"detail": "This request did not come from the local Hey Broski app"}, status_code=403)
-    return await call_next(request)
+        if (origin and origin not in web_origins) or (
+            not origin and request.headers.get("sec-fetch-site") == "cross-site"
+        ):
+            return JSONResponse({"detail": "This request did not come from the local Hey Broski app"},
+                                status_code=403, headers={"Cache-Control": "no-store"})
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 @app.get("/api/onboarding")
@@ -119,7 +130,7 @@ async def start_connection(provider: str) -> dict[str, str]:
 
 @app.get("/api/accounts/{provider}/callback")
 async def connection_callback(provider: str, state: str = "", code: str = "", error: str = "") -> RedirectResponse:
-    base = os.getenv("HEYBROSKI_WEB_BASE_URL", "http://localhost:3000").rstrip("/")
+    base = os.getenv("HEYBROSKI_WEB_BASE_URL", "http://localhost:3000").strip().rstrip("/")
     if provider not in {"gmail", "outlook"}:
         raise HTTPException(404, "Unknown mail provider")
     if error or not code:
@@ -420,10 +431,11 @@ async def delete_document(document_id: str) -> Response:
 
 @app.post("/api/documents", response_model=DocumentRecord, status_code=201)
 async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
-    payload = await file.read()
+    max_bytes = 10 * 1024 * 1024
+    payload = await file.read(max_bytes + 1)
     if not payload:
         raise HTTPException(400, "The uploaded file is empty")
-    if len(payload) > 10 * 1024 * 1024:
+    if len(payload) > max_bytes:
         raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "Files are limited to 10 MB")
     content_type = file.content_type or "application/octet-stream"
     try:
@@ -438,7 +450,7 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(422, f"Could not extract text: {exc}") from exc
+        raise HTTPException(422, "Could not extract text from the document") from exc
     if len(text.strip()) < 10:
         raise HTTPException(422, "No usable text was found in this document")
     document = repository.add_document(file.filename or "document", content_type, len(payload), text.strip())
@@ -458,4 +470,4 @@ async def list_audit() -> dict[str, Any]:
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("app.main:app", host="127.0.0.1", port=8000, reload=True, access_log=False)

@@ -9,6 +9,7 @@ services:
       # The host-gateway path works in Docker Desktop and in Codespaces where
       # direct bridge traffic between sibling containers may be filtered.
       - API_INTERNAL_BASE_URL=http://host.docker.internal:8000
+      - HEYBROSKI_WEB_BASE_URL=${HEYBROSKI_WEB_BASE_URL:-http://localhost:3000}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:

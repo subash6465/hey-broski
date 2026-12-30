@@ -12,7 +12,7 @@ From the repository root:
 
 ```bash
 pip install -r apps/api/requirements-dev.txt
-uvicorn apps.api.app.main:app --reload
+uvicorn apps.api.app.main:app --reload --host 127.0.0.1 --no-access-log
 pytest apps/api/tests
 ```
 

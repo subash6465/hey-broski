@@ -213,7 +213,7 @@ def test_chat_endpoint_reports_actual_local_generation(tmp_path: Path, monkeypat
         return httpx.Response(200, json={"message": {"content": "A reply is due. [Source 1] Approval is required before acting."}})
 
     mock_ollama(monkeypatch, respond)
-    with TestClient(main.app) as client:
+    with TestClient(main.app, base_url="http://localhost:8000") as client:
         health = client.get("/api/health").json()
         assert health["inference_enabled"] is True
         assert health["services"]["ollama"] == "available"
@@ -235,7 +235,7 @@ def test_failed_generation_does_not_save_partial_turn(tmp_path: Path, monkeypatc
     monkeypatch.setattr(main, "assistant", service)
     mock_ollama(monkeypatch, lambda request: httpx.Response(404, json={"error": "model not found"}))
 
-    with TestClient(main.app) as client:
+    with TestClient(main.app, base_url="http://localhost:8000") as client:
         session_id = client.post("/api/chat/sessions").json()["session_id"]
         reply = client.post(
             f"/api/chat/sessions/{session_id}/messages",

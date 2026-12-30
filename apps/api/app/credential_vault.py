@@ -26,26 +26,34 @@ class CredentialVault:
         self._lock = Lock()
 
     def _cipher(self) -> Fernet:
+        if self.key_path.exists():
+            return Fernet(self.key_path.read_bytes())
         if os.name == "nt":
             try:
                 account = str(self.data_dir.resolve())
                 saved = keyring.get_password("Hey Broski vault", account)
                 if not saved:
+                    if self._read():
+                        raise RuntimeError("The Windows credential store is missing the existing vault key")
                     saved = Fernet.generate_key().decode("ascii")
                     keyring.set_password("Hey Broski vault", account, saved)
                 return Fernet(saved.encode("ascii"))
-            except KeyringError:
-                # Portable fallback for environments without an OS credential backend.
-                pass
-        if not self.key_path.exists():
-            key = Fernet.generate_key()
-            try:
-                descriptor = os.open(self.key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            except FileExistsError:
-                pass
-            else:
-                with os.fdopen(descriptor, "wb") as handle:
-                    handle.write(key)
+            except Exception as exc:
+                # The Windows backend can propagate ERROR_NO_SUCH_LOGON_SESSION
+                # directly when a process runs without an interactive session.
+                if not isinstance(exc, KeyringError) and getattr(exc, "winerror", None) != 1312:
+                    raise
+                if self._read():
+                    raise RuntimeError("The Windows credential store is unavailable for the existing vault") from exc
+        elif self._read():
+            raise RuntimeError("The file containing the existing vault key is missing")
+        try:
+            descriptor = os.open(self.key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(Fernet.generate_key())
         return Fernet(self.key_path.read_bytes())
 
     def _read(self) -> dict[str, str]:
