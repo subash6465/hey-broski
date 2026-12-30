@@ -208,16 +208,18 @@ async def save_sync_preferences(account_id: str, preferences: SyncPreferencesInp
     if not repository.get_account(account_id):
         raise HTTPException(404, "Account not found")
     previous = repository.get_sync_preferences(account_id)
-    changed = not previous or any((previous[key] != value for key, value in {
-        "history_months": preferences.history_months, "interval_hours": preferences.interval_hours,
-        "include_sent": int(preferences.include_sent)}.items()))
-    with mail_sync.maintenance(account_id, allow_running=not changed):
-        result = repository.save_sync_preferences(account_id, preferences.history_months, preferences.interval_hours, preferences.include_sent)
-        if changed:
+    rebuild = (
+        not previous
+        or previous["history_months"] != preferences.history_months
+        or previous["include_sent"] != preferences.include_sent
+    )
+    with mail_sync.maintenance(account_id, allow_running=not rebuild):
+        if rebuild:
             async with assistant.mail_vectors.lock:
                 await asyncio.to_thread(assistant.mail_vectors.remove_account, account_id)
                 repository.reset_sync_job(account_id)
-    if changed:
+        result = repository.save_sync_preferences(account_id, preferences.history_months, preferences.interval_hours, preferences.include_sent)
+    if rebuild:
         mail_sync.schedule(account_id)
     return result
 

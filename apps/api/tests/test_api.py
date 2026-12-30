@@ -100,6 +100,43 @@ async def test_manual_and_scheduled_imports_wait_for_mail_purge(tmp_path: Path, 
 
 
 @pytest.mark.asyncio
+async def test_mail_preferences_can_retry_after_index_cleanup_fails(tmp_path: Path, monkeypatch) -> None:
+    repository = Repository(tmp_path / "api.db")
+    repository.initialize()
+    account = repository.upsert_account("gmail", "owner@example.test", "Owner")
+    account_id = account["id"]
+    repository.save_sync_preferences(account_id, 12, 24, True)
+    service = MailSync(repository, Mock())
+    schedule = Mock()
+    remove = Mock(side_effect=[RuntimeError("Index unavailable"), None])
+    monkeypatch.setattr(main, "repository", repository)
+    monkeypatch.setattr(main, "assistant", AssistantService(repository, main.settings))
+    monkeypatch.setattr(main, "mail_sync", service)
+    monkeypatch.setattr(service, "schedule", schedule)
+    monkeypatch.setattr(main.assistant.mail_vectors, "remove_account", remove)
+
+    transport = httpx.ASGITransport(app=main.app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost:8000") as client:
+        path = f"/api/accounts/{account_id}/sync-preferences"
+        preferences = {"history_months": 6, "interval_hours": 24, "include_sent": True}
+        assert (await client.put(path, json=preferences)).status_code == 500
+        assert repository.get_sync_preferences(account_id)["history_months"] == 12
+        schedule.assert_not_called()
+        assert (await client.put(path, json=preferences)).status_code == 200
+        assert repository.get_sync_preferences(account_id)["history_months"] == 6
+        assert remove.call_count == 2
+        schedule.assert_called_once_with(account_id)
+
+        repository.upsert_mail_source(account_id, "gmail", "fixture", "Old mail", "Retain this mail",
+                                      "2026-10-01T00:00:00+00:00", "sender@example.test", "inbox")
+        assert (await client.put(path, json={**preferences, "interval_hours": 6})).status_code == 200
+        assert repository.get_sync_preferences(account_id)["interval_hours"] == 6
+        assert repository.search_mail_sources("Retain this mail")
+        assert remove.call_count == 2
+        schedule.assert_called_once_with(account_id)
+
+
+@pytest.mark.asyncio
 async def test_slow_pdf_extraction_does_not_block_liveness(tmp_path: Path, monkeypatch) -> None:
     from threading import Event
 
