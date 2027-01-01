@@ -722,6 +722,13 @@ class Repository:
             connection.execute(f"UPDATE mail_chunks SET vector_model=? WHERE id IN ({','.join('?' for _ in ids)})",
                                (model, *ids))
 
+    def invalidate_mail_vectors(self, account_id: str) -> None:
+        # Commit before deleting from LanceDB. If cleanup is partial or SQL
+        # rolls back later, retained chunks remain eligible for re-embedding.
+        with self._lock, self.connect() as connection:
+            connection.execute("UPDATE mail_chunks SET vector_model=NULL WHERE account_id=? AND vector_model IS NOT NULL",
+                               (account_id,))
+
     def mail_messages_for_chunks(self, ids: list[int], *, direction: str | None = None,
                                  sender: str | None = None, recipient: str | None = None,
                                  attachment_name: str | None = None, account_email: str | None = None,

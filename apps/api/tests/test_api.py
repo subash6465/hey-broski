@@ -137,6 +137,77 @@ async def test_mail_preferences_can_retry_after_index_cleanup_fails(tmp_path: Pa
 
 
 @pytest.mark.asyncio
+async def test_partial_lancedb_cleanup_requeues_retained_mail_vectors(tmp_path: Path, monkeypatch) -> None:
+    import lancedb
+
+    repository = Repository(tmp_path / "api.db")
+    repository.initialize()
+    account_id = repository.upsert_account("gmail", "fixture@example.test", "Fixture")["id"]
+    other_id = repository.upsert_account("gmail", "other@example.test", "Other")["id"]
+    original = repository.save_sync_preferences(account_id, 12, 24, True)
+    for owner in (account_id, other_id):
+        repository.upsert_mail_message(normalize_gmail_message({
+            "id": "m1", "internalDate": "1790870400000",
+            "payload": {"headers": [{"name": "Subject", "value": "A test message"}]},
+        }, owner, "fixture@example.test"))
+    repository.start_sync_job(account_id)
+    repository.update_sync_job(account_id, "complete")
+    original_job = repository.get_sync_job(account_id)
+    assistant = AssistantService(repository, main.settings)
+    vectors = assistant.mail_vectors
+    db = lancedb.connect(str(tmp_path / "lancedb"))
+    chunks = repository.pending_mail_vectors(vectors.model)
+    rows = [{"chunk_id": c["id"], "account_id": c["account_id"], "message_id": c["message_id"],
+             "vector": [1.0, 0.0]} for c in chunks]
+    assert {row["account_id"] for row in rows} == {account_id, other_id}
+    repository.mark_mail_vectors([row["chunk_id"] for row in rows], vectors.model)
+    db.create_table(vectors.table_name, data=rows)
+    db.create_table("mail_previous", data=rows)
+    visible_during_cleanup = []
+
+    def open_table(name):
+        if name == "mail_previous":
+            visible_during_cleanup.extend(Repository(repository.path).pending_mail_vectors(vectors.model))
+            raise OSError("fixture failed after the active table was cleaned")
+        return db.open_table(name)
+
+    cleanup_db = Mock()
+    cleanup_db.list_tables.return_value.tables = [vectors.table_name, "mail_previous"]
+    cleanup_db.open_table.side_effect = open_table
+    monkeypatch.setattr(vectors, "_database", lambda: cleanup_db)
+    monkeypatch.setattr(main, "repository", repository)
+    monkeypatch.setattr(main, "assistant", assistant)
+    monkeypatch.setattr(main, "mail_sync", MailSync(repository, Mock()))
+
+    transport = httpx.ASGITransport(app=main.app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost:8000") as client:
+        response = await client.put(f"/api/accounts/{account_id}/sync-preferences",
+                                    json={"history_months": 6, "interval_hours": 24, "include_sent": True})
+    assert response.status_code == 500
+    assert repository.get_sync_preferences(account_id) == original
+    assert repository.get_sync_job(account_id) == original_job
+    assert repository.mail_pipeline_counts(account_id, vectors.model)["searchable_messages"] == 1
+    assert db.open_table(vectors.table_name).count_rows(f"account_id = '{account_id}'") == 0
+    assert db.open_table("mail_previous").count_rows(f"account_id = '{account_id}'") == 1
+    assert db.open_table(vectors.table_name).count_rows(f"account_id = '{other_id}'") == 1
+    assert [chunk["account_id"] for chunk in visible_during_cleanup] == [account_id]
+    pending = Repository(repository.path).pending_mail_vectors(vectors.model)
+    assert [chunk["account_id"] for chunk in pending] == [account_id]
+
+    def embed(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/embed"
+        assert len(json.loads(request.content)["input"]) == 1
+        return httpx.Response(200, json={"embeddings": [[1.0, 0.0]]})
+
+    httpx_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: httpx_client(transport=httpx.MockTransport(embed), **kwargs))
+    monkeypatch.setattr(vectors, "_database", lambda: db)
+    assert await vectors.index_batch() == 1
+    assert db.open_table(vectors.table_name).count_rows(f"account_id = '{account_id}'") == 1
+    assert not repository.pending_mail_vectors(vectors.model)
+
+
+@pytest.mark.asyncio
 async def test_mail_preferences_roll_back_when_save_fails_after_sqlite_cleanup(tmp_path: Path, monkeypatch) -> None:
     repository = Repository(tmp_path / "api.db")
     repository.initialize()

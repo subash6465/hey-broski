@@ -9,6 +9,7 @@ import pytest
 from app import credential_vault
 from app.connectors import ConnectorService
 from app.credential_vault import CredentialVault
+from app.mail_sync import MailSync
 from app.repository import Repository
 
 
@@ -164,3 +165,151 @@ async def test_refresh_saves_rotated_tokens_during_a_windows_keyring_outage(tmp_
     }
     assert json.loads(vault.values_path.read_bytes())["account:sibling"] == sibling
     write_key.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["file unreadable", "file malformed", "keyring error", "keyring malformed"])
+def test_key_loading_failure_keeps_healthy_source_usable(tmp_path, monkeypatch, failure):
+    vault = CredentialVault(tmp_path)
+    windows_key, portable_key = (credential_vault.Fernet.generate_key() for _ in range(2))
+    windows = credential_vault.Fernet(windows_key)
+    portable = credential_vault.Fernet(portable_key)
+    read_key, write_key = Mock(return_value=windows_key.decode("ascii")), Mock()
+    monkeypatch.setattr(credential_vault.keyring, "get_password", read_key)
+    monkeypatch.setattr(credential_vault.keyring, "set_password", write_key)
+    portable_contents = b"malformed key" if failure == "file malformed" else portable_key
+    vault.key_path.write_bytes(portable_contents)
+    target, sibling = (windows, portable) if failure.startswith("file") else (portable, windows)
+    original = {
+        "target": target.encrypt(b'{"value":"before"}').decode("ascii"),
+        "sibling": sibling.encrypt(b'{"value":"keep"}').decode("ascii"),
+    }
+    vault.values_path.write_text(json.dumps(original), encoding="utf-8")
+
+    read_bytes = type(vault.key_path).read_bytes
+
+    def locked_read(path):
+        if path == vault.key_path:
+            raise PermissionError("fixture key file locked")
+        return read_bytes(path)
+
+    if failure == "file unreadable":
+        monkeypatch.setattr(type(vault.key_path), "read_bytes", locked_read)
+    elif failure == "keyring error":
+        read_key.side_effect = OSError("fixture keyring unavailable")
+    elif failure == "keyring malformed":
+        read_key.return_value = "invalid key from backend"
+
+    assert vault.get("target") == {"value": "before"}
+    vault.put("target", {"value": "after"})
+    assert vault.get("target") == {"value": "after"}
+    updated = json.loads(vault.values_path.read_bytes())
+    assert updated["sibling"] == original["sibling"]
+    assert json.loads(target.decrypt(updated["target"].encode("ascii"))) == {"value": "after"}
+    with pytest.raises(RuntimeError, match="could not be decrypted"):
+        vault.put("new", {"value": "must not be saved"})
+    assert json.loads(vault.values_path.read_bytes()) == updated
+
+    vault.delete("sibling")
+    vault.put("new", {"value": "new"})
+    new_token = json.loads(vault.values_path.read_bytes())["new"]
+    assert json.loads(target.decrypt(new_token.encode("ascii"))) == {"value": "new"}
+    assert read_bytes(vault.key_path) == portable_contents
+    write_key.assert_not_called()
+
+
+@pytest.mark.parametrize("payload", [b"{broken", b"null", b'["value"]'])
+def test_authenticated_non_object_payload_cannot_be_replaced(tmp_path, monkeypatch, payload):
+    vault = CredentialVault(tmp_path)
+    key = credential_vault.Fernet.generate_key()
+    cipher = credential_vault.Fernet(key)
+    vault.key_path.write_bytes(key)
+    monkeypatch.setattr(credential_vault.keyring, "get_password", Mock(return_value=None))
+    write_key = Mock()
+    monkeypatch.setattr(credential_vault.keyring, "set_password", write_key)
+    vault.values_path.write_text(json.dumps({"damaged": cipher.encrypt(payload).decode("ascii")}), encoding="utf-8")
+    original = vault.values_path.read_bytes()
+
+    with pytest.raises(RuntimeError):
+        vault.put("damaged", {"value": "must not replace"})
+    with pytest.raises(RuntimeError):
+        vault.put("new", {"value": "must not be added"})
+    with pytest.raises(RuntimeError):
+        vault.get("damaged")
+    assert vault.values_path.read_bytes() == original
+    assert vault.key_path.read_bytes() == key
+    write_key.assert_not_called()
+
+
+@pytest.mark.parametrize("populated", [True, False])
+def test_no_usable_key_keeps_broken_sources_untouched(tmp_path, monkeypatch, populated):
+    vault = CredentialVault(tmp_path)
+    vault.key_path.write_bytes(b"malformed key")
+    monkeypatch.setattr(credential_vault.keyring, "get_password", Mock(side_effect=OSError("fixture keyring error")))
+    write_key = Mock()
+    monkeypatch.setattr(credential_vault.keyring, "set_password", write_key)
+    saved = b'{"existing":"fixture ciphertext"}'
+    if populated:
+        vault.values_path.write_bytes(saved)
+        with pytest.raises(RuntimeError, match="existing vault key"):
+            vault.get("existing")
+    with pytest.raises(RuntimeError, match="vault key"):
+        vault.put("new", {"value": "must not be saved"})
+    if populated:
+        assert vault.values_path.read_bytes() == saved
+    else:
+        assert not vault.values_path.exists()
+    assert vault.key_path.read_bytes() == b"malformed key"
+    write_key.assert_not_called()
+
+
+def test_empty_windows_credential_is_not_replaced_when_vault_is_new(tmp_path, monkeypatch):
+    vault = CredentialVault(tmp_path)
+    monkeypatch.setattr(credential_vault.keyring, "get_password", Mock(return_value=""))
+    write_key = Mock()
+    monkeypatch.setattr(credential_vault.keyring, "set_password", write_key)
+    with pytest.raises(RuntimeError, match="vault key"):
+        vault.put("new", {"value": "must not be saved"})
+    assert not vault.values_path.exists()
+    assert not vault.key_path.exists()
+    write_key.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_refresh_replace_failure_preserves_vault_and_fails_sync_job(tmp_path, monkeypatch):
+    vault = CredentialVault(tmp_path)
+    vault.key_path.write_bytes(credential_vault.Fernet.generate_key())
+    monkeypatch.setattr(credential_vault.keyring, "get_password", Mock(return_value=None))
+    monkeypatch.setenv("MICROSOFT_CLIENT_ID", "fixture-client")
+    repository = Repository(tmp_path / "fixture.db")
+    repository.initialize()
+    account = repository.upsert_account("outlook", "fixture@example.test", "Fixture")
+    account_id = account["id"]
+    repository.save_sync_preferences(account_id, 12, 24, True)
+    entry = f"account:{account_id}"
+    vault.put(entry, {"refresh_token": "old-refresh"})
+    original = vault.values_path.read_bytes()
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/token")
+        return httpx.Response(200, json={"access_token": "new-access", "refresh_token": "new-refresh"})
+
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: async_client(transport=httpx.MockTransport(provider), **kwargs))
+    replace = type(vault.values_path).replace
+
+    def fail_replace(source, target):
+        if target == vault.values_path:
+            assert json.loads(source.read_bytes())[entry] != json.loads(original)[entry]
+            raise PermissionError("fixture filesystem detail")
+        return replace(source, target)
+
+    monkeypatch.setattr(type(vault.values_path), "replace", fail_replace)
+    sync = MailSync(repository, ConnectorService(repository, vault))
+    await sync.run(account_id, manual=True)
+
+    assert repository.get_sync_job(account_id)["status"] == "failed"
+    assert repository.get_sync_job(account_id)["error"] == "The local credential vault could not save refreshed mailbox credentials"
+    assert repository.get_account(account_id)["sync_error"] == repository.get_sync_job(account_id)["error"]
+    assert vault.values_path.read_bytes() == original
+    assert vault.get(entry) == {"refresh_token": "old-refresh"}
+    assert not list(tmp_path.glob("*.tmp"))

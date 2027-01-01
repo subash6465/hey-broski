@@ -14,6 +14,7 @@ import httpx
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile, status, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse, RedirectResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .assistant import AssistantService, ModelResponseError
@@ -153,7 +154,8 @@ async def disconnect_account(account_id: str) -> Response:
         raise HTTPException(404, "Account not found")
     with mail_sync.maintenance(account_id):
         async with assistant.mail_vectors.lock:
-            await asyncio.to_thread(assistant.mail_vectors.remove_account, account_id)
+            await run_in_threadpool(repository.invalidate_mail_vectors, account_id)
+            await run_in_threadpool(assistant.mail_vectors.remove_account, account_id)
             vault.delete(f"account:{account_id}")
             repository.delete_account(account_id)
     return Response(status_code=204)
@@ -196,7 +198,8 @@ async def delete_imported_mail(account_id: str) -> Response:
     with mail_sync.maintenance(account_id, allow_running=True):
         await mail_sync.stop(account_id, "canceled")
         async with assistant.mail_vectors.lock:
-            await asyncio.to_thread(assistant.mail_vectors.remove_account, account_id)
+            await run_in_threadpool(repository.invalidate_mail_vectors, account_id)
+            await run_in_threadpool(assistant.mail_vectors.remove_account, account_id)
             repository.reset_sync_job(account_id, purge_mail_conversations=True)
             repository.start_sync_job(account_id)
             repository.set_sync_control(account_id, "canceled")
@@ -217,7 +220,8 @@ async def save_sync_preferences(account_id: str, preferences: SyncPreferencesInp
     with mail_sync.maintenance(account_id, allow_running=not rebuild):
         if rebuild:
             async with assistant.mail_vectors.lock:
-                result = await asyncio.to_thread(
+                await run_in_threadpool(repository.invalidate_mail_vectors, account_id)
+                result = await run_in_threadpool(
                     repository.save_sync_preferences, *values, remove_vectors=assistant.mail_vectors.remove_account,
                 )
         else:
