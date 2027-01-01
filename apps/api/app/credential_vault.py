@@ -96,11 +96,15 @@ class CredentialVault:
         with self._lock:
             values = self._read()
             ciphers = self._ciphers(existing_values=bool(values))
-            used = {key: self._decrypt(ciphers, token)[0] for key, token in values.items()}
-            # Keep existing entries on their original key. A new entry follows
-            # the established key, preferring Credential Manager for mixed vaults.
-            cipher = used[name] if name in used else next(
-                (candidate for candidate in ciphers if candidate in used.values()), ciphers[0])
+            if name in values:
+                # A refresh only needs the target's existing key. Keep sibling
+                # ciphertext intact even when its key is temporarily unavailable.
+                cipher, _ = self._decrypt(ciphers, values[name])
+            else:
+                # A new entry follows the established key, preferring Credential
+                # Manager when both keys are in use.
+                used = {self._decrypt(ciphers, token)[0] for token in values.values()}
+                cipher = next((candidate for candidate in ciphers if candidate in used), ciphers[0])
             values[name] = cipher.encrypt(json.dumps(value).encode("utf-8")).decode("ascii")
             temporary = self.values_path.with_suffix(".tmp")
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

@@ -45,7 +45,7 @@ The intended deployment is one trusted owner on one computer. Keep both host por
 ## Vault upgrade and rollback
 
 - Before changing versions, keep a matched backup of the SQLite database and encrypted vault. Preserve the portable key if present and access to the matching Credential Manager entry. The entry is associated with the resolved data directory of the original Windows account.
-- Opening an existing vault preserves its ciphertext. Replacing an entry preserves its key. New entries use the vault's established key, preferring Credential Manager when entries use both keys.
+- Opening an existing vault preserves its ciphertext. Replacing a readable entry uses its original key and keeps sibling ciphertext intact, even if a sibling key is temporarily unavailable. Replacing an unreadable entry fails before saving. Adding an entry requires access to all existing entries to establish the vault's key preference. Credential Manager takes precedence when both keys are in use.
 - An older build that reads only one key can leave entries inaccessible in a mixed vault. Restore the matched pre-upgrade backup if you need to roll back to such a build. Use the original storage environment to recover entries first if the backup location or Windows account changed.
 
 ## Mail index recovery
