@@ -137,6 +137,75 @@ async def test_mail_preferences_can_retry_after_index_cleanup_fails(tmp_path: Pa
 
 
 @pytest.mark.asyncio
+async def test_mail_preferences_roll_back_when_save_fails_after_sqlite_cleanup(tmp_path: Path, monkeypatch) -> None:
+    repository = Repository(tmp_path / "api.db")
+    repository.initialize()
+    account = repository.upsert_account("gmail", "owner@example.test", "Owner")
+    account_id = account["id"]
+    original = repository.save_sync_preferences(account_id, 12, 24, True)
+    repository.upsert_mail_message(normalize_gmail_message({
+        "id": "m1", "internalDate": "1790870400000",
+        "payload": {"headers": [{"name": "Subject", "value": "Private fixture"}]},
+    }, account_id, account["email"]))
+    repository.upsert_mail_source(account_id, "gmail", "m1", "Private fixture", "Private fixture text",
+                                  "2026-10-01T00:00:00+00:00", "sender@example.test", "inbox")
+    repository.start_sync_job(account_id)
+    original_job = repository.get_sync_job(account_id)
+    with repository.connect() as connection:
+        connection.execute("""CREATE TRIGGER fail_preferences_save BEFORE UPDATE ON sync_preferences
+            WHEN NOT EXISTS (SELECT 1 FROM mail_messages WHERE account_id=NEW.account_id)
+            BEGIN SELECT RAISE(ABORT, 'simulated preference write failure after cleanup'); END""")
+
+    service = MailSync(repository, Mock())
+    schedule, remove = Mock(), Mock()
+    monkeypatch.setattr(main, "repository", repository)
+    monkeypatch.setattr(main, "assistant", AssistantService(repository, main.settings))
+    monkeypatch.setattr(main, "mail_sync", service)
+    monkeypatch.setattr(service, "schedule", schedule)
+    monkeypatch.setattr(main.assistant.mail_vectors, "remove_account", remove)
+
+    transport = httpx.ASGITransport(app=main.app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost:8000") as client:
+        path = f"/api/accounts/{account_id}/sync-preferences"
+        preferences = {"history_months": 6, "interval_hours": 24, "include_sent": False}
+        assert (await client.put(path, json=preferences)).status_code == 500
+        assert repository.get_sync_preferences(account_id) == original
+        assert repository.get_sync_job(account_id) == original_job
+        assert repository.search_mail_sources("Private fixture")
+        assert repository.search_mail_messages("Private fixture")
+        remove.assert_not_called()
+        schedule.assert_not_called()
+
+        with repository.connect() as connection:
+            connection.execute("DROP TRIGGER fail_preferences_save")
+        assert (await client.put(path, json=preferences)).status_code == 200
+        assert repository.get_sync_preferences(account_id)["include_sent"] == 0
+        assert repository.get_sync_job(account_id) is None
+        assert repository.search_mail_sources("Private fixture") == []
+        assert repository.search_mail_messages("Private fixture") == []
+        remove.assert_called_once_with(account_id)
+        schedule.assert_called_once_with(account_id)
+
+
+@pytest.mark.asyncio
+async def test_document_limit_uses_file_size_and_skips_extraction_above_limit(tmp_path: Path, monkeypatch) -> None:
+    repository = Repository(tmp_path / "api.db")
+    repository.initialize()
+    monkeypatch.setattr(main, "repository", repository)
+    extract = Mock(return_value="Synthetic document text.")
+    monkeypatch.setattr(main, "extract_pdf_text", extract)
+    limit = 10 * 1024 * 1024
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://localhost:8000") as client:
+        fixture = b"x" * limit
+        upload = await client.post("/api/documents", files={"file": ("fixture.pdf", fixture, "application/pdf")})
+        assert upload.status_code == 201
+        rejected = await client.post("/api/documents", files={"file": ("over.pdf", fixture + b"x", "application/pdf")})
+        assert rejected.status_code == 413
+        extract.assert_called_once_with(fixture)
+        assert [item["filename"] for item in (await client.get("/api/documents")).json()] == ["fixture.pdf"]
+
+
+@pytest.mark.asyncio
 async def test_slow_pdf_extraction_does_not_block_liveness(tmp_path: Path, monkeypatch) -> None:
     from threading import Event
 

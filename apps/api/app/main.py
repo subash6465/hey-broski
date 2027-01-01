@@ -213,12 +213,15 @@ async def save_sync_preferences(account_id: str, preferences: SyncPreferencesInp
         or previous["history_months"] != preferences.history_months
         or previous["include_sent"] != preferences.include_sent
     )
+    values = (account_id, preferences.history_months, preferences.interval_hours, preferences.include_sent)
     with mail_sync.maintenance(account_id, allow_running=not rebuild):
         if rebuild:
             async with assistant.mail_vectors.lock:
-                await asyncio.to_thread(assistant.mail_vectors.remove_account, account_id)
-                repository.reset_sync_job(account_id)
-        result = repository.save_sync_preferences(account_id, preferences.history_months, preferences.interval_hours, preferences.include_sent)
+                result = await asyncio.to_thread(
+                    repository.save_sync_preferences, *values, remove_vectors=assistant.mail_vectors.remove_account,
+                )
+        else:
+            result = repository.save_sync_preferences(*values)
     if rebuild:
         mail_sync.schedule(account_id)
     return result
