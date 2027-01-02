@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -456,13 +456,23 @@ class Repository:
             self._remove_action_cards(connection, related)
             return connection.execute("DELETE FROM connected_accounts WHERE id = ?", (account_id,)).rowcount > 0
 
-    def save_sync_preferences(self, account_id: str, history_months: int, interval_hours: int, include_sent: bool) -> dict[str, Any]:
+    def save_sync_preferences(
+        self, account_id: str, history_months: int, interval_hours: int, include_sent: bool,
+        *, remove_vectors: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
         with self._lock, self.connect() as connection:
+            if remove_vectors is not None:
+                self._reset_sync_job(connection, account_id)
             connection.execute("""INSERT INTO sync_preferences VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(account_id) DO UPDATE SET history_months=excluded.history_months,
                 interval_hours=excluded.interval_hours, include_sent=excluded.include_sent, updated_at=excluded.updated_at""",
                 (account_id, history_months, interval_hours, int(include_sent), now_iso()))
-        return self.get_sync_preferences(account_id) or {}
+            row = connection.execute("SELECT * FROM sync_preferences WHERE account_id=?", (account_id,)).fetchone()
+            # Keep the derived index intact when SQLite rejects the preference
+            # write. A vector cleanup exception rolls back the SQLite changes.
+            if remove_vectors is not None:
+                remove_vectors(account_id)
+            return dict(row)
 
     def get_sync_preferences(self, account_id: str) -> dict[str, Any] | None:
         with self.connect() as connection:
@@ -712,6 +722,13 @@ class Repository:
             connection.execute(f"UPDATE mail_chunks SET vector_model=? WHERE id IN ({','.join('?' for _ in ids)})",
                                (model, *ids))
 
+    def invalidate_mail_vectors(self, account_id: str) -> None:
+        # Commit before deleting from LanceDB. If cleanup is partial or SQL
+        # rolls back later, retained chunks remain eligible for re-embedding.
+        with self._lock, self.connect() as connection:
+            connection.execute("UPDATE mail_chunks SET vector_model=NULL WHERE account_id=? AND vector_model IS NOT NULL",
+                               (account_id,))
+
     def mail_messages_for_chunks(self, ids: list[int], *, direction: str | None = None,
                                  sender: str | None = None, recipient: str | None = None,
                                  attachment_name: str | None = None, account_email: str | None = None,
@@ -821,24 +838,28 @@ class Repository:
 
     def reset_sync_job(self, account_id: str, purge_mail_conversations: bool = False) -> None:
         with self._lock, self.connect() as connection:
-            if purge_mail_conversations:
-                turns = {row["turn_id"] for row in connection.execute("SELECT turn_id, metadata FROM messages WHERE role='assistant'")
-                    if any(source.get("source_id", "").startswith(f"{account_id}:")
-                           for source in json.loads(row["metadata"]).get("sources", []))}
-                for turn_id in turns:
-                    connection.execute("DELETE FROM messages WHERE turn_id=?", (turn_id,))
-            related = {row["id"] for row in connection.execute("SELECT id, sources FROM actions")
-                if any(source.get("source_id", "").startswith(f"{account_id}:") for source in json.loads(row["sources"]))}
-            for action_id in related:
-                connection.execute("DELETE FROM actions WHERE id=?", (action_id,))
-            self._remove_action_cards(connection, related)
-            connection.execute("DELETE FROM mail_sources WHERE account_id=?", (account_id,))
-            connection.execute("DELETE FROM mail_messages WHERE account_id=?", (account_id,))
-            connection.execute("DELETE FROM sync_jobs WHERE account_id=?", (account_id,))
-            connection.execute("DELETE FROM sync_manifest WHERE account_id=?", (account_id,))
-            connection.execute("UPDATE connected_accounts SET last_synced_at=NULL, sync_error=NULL WHERE id=?", (account_id,))
-            connection.execute("UPDATE connected_accounts SET gmail_history_id=NULL WHERE id=?", (account_id,))
-            connection.execute("UPDATE connected_accounts SET mail_index_backfill_at=NULL WHERE id=?", (account_id,))
+            self._reset_sync_job(connection, account_id, purge_mail_conversations)
+
+    def _reset_sync_job(
+        self, connection: sqlite3.Connection, account_id: str, purge_mail_conversations: bool = False,
+    ) -> None:
+        if purge_mail_conversations:
+            turns = {row["turn_id"] for row in connection.execute("SELECT turn_id, metadata FROM messages WHERE role='assistant'")
+                if any(source.get("source_id", "").startswith(f"{account_id}:")
+                       for source in json.loads(row["metadata"]).get("sources", []))}
+            for turn_id in turns:
+                connection.execute("DELETE FROM messages WHERE turn_id=?", (turn_id,))
+        related = {row["id"] for row in connection.execute("SELECT id, sources FROM actions")
+            if any(source.get("source_id", "").startswith(f"{account_id}:") for source in json.loads(row["sources"]))}
+        for action_id in related:
+            connection.execute("DELETE FROM actions WHERE id=?", (action_id,))
+        self._remove_action_cards(connection, related)
+        connection.execute("DELETE FROM mail_sources WHERE account_id=?", (account_id,))
+        connection.execute("DELETE FROM mail_messages WHERE account_id=?", (account_id,))
+        connection.execute("DELETE FROM sync_jobs WHERE account_id=?", (account_id,))
+        connection.execute("DELETE FROM sync_manifest WHERE account_id=?", (account_id,))
+        connection.execute("""UPDATE connected_accounts SET last_synced_at=NULL, sync_error=NULL,
+            gmail_history_id=NULL, mail_index_backfill_at=NULL WHERE id=?""", (account_id,))
 
     def update_sync_job(self, account_id: str, status: str, page_token: str | None = None, increment: int = 0, error: str | None = None, skipped: int = 0, total_estimate: int | None = None) -> None:
         with self._lock, self.connect() as connection:

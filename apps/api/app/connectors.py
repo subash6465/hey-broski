@@ -156,7 +156,11 @@ class ConnectorService:
                 response.raise_for_status()
                 updated = response.json()
                 tokens.update(updated)
-                self.vault.put(f"account:{account['id']}", tokens)
-                return tokens["access_token"]
+                access_token = tokens["access_token"]
         except (httpx.HTTPError, KeyError, ValueError) as exc:
             raise ConnectionError("The account authorization expired. Reconnect this mailbox") from exc
+        try:
+            self.vault.put(f"account:{account['id']}", tokens)
+        except (OSError, RuntimeError) as exc:
+            raise ConnectionError("The local credential vault could not save refreshed mailbox credentials") from exc
+        return access_token

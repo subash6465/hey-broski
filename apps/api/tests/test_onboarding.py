@@ -46,7 +46,7 @@ def test_profile_connection_and_real_mail_import(tmp_path: Path, monkeypatch) ->
     real_client = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real_client(transport=httpx.MockTransport(provider), **kwargs))
 
-    with TestClient(main.app) as client:
+    with TestClient(main.app, base_url="http://localhost:8000") as client:
         assert client.get("/api/onboarding").json()["ready"] is False
         assert client.post("/api/accounts/gmail/start").status_code == 409
         profile = {"first_name": "Asha", "last_name": "Rao", "date_of_birth": "1997-05-12", "country_code": "+91", "phone_number": "9876543210", "gender": "female", "time_zone": "Asia/Kolkata"}
@@ -86,7 +86,7 @@ def test_profile_connection_and_real_mail_import(tmp_path: Path, monkeypatch) ->
 
 def test_foreign_origin_cannot_write_profile(tmp_path: Path) -> None:
     main.repository = Repository(tmp_path / "api.db")
-    with TestClient(main.app) as client:
+    with TestClient(main.app, base_url="http://localhost:8000") as client:
         response = client.put("/api/profile", headers={"Origin": "https://unrelated.example"}, json={
             "first_name": "Asha", "last_name": "Rao", "date_of_birth": "1997-05-12", "country_code": "+91", "phone_number": "9876543210", "gender": "female", "time_zone": "Asia/Kolkata"})
         assert response.status_code == 403
@@ -96,7 +96,7 @@ def test_foreign_origin_cannot_write_profile(tmp_path: Path) -> None:
 def test_google_desktop_json_accepts_google_issued_auth_uri(tmp_path: Path) -> None:
     main.repository = Repository(tmp_path / "api.db")
     main.vault = CredentialVault(tmp_path)
-    with TestClient(main.app) as client:
+    with TestClient(main.app, base_url="http://localhost:8000") as client:
         credentials = {"installed": {"client_id": "abc.apps.googleusercontent.com", "client_secret": "secret",
             "auth_uri": "https://accounts.google.com/o/oauth2/auth", "token_uri": "https://oauth2.googleapis.com/token",
             "redirect_uris": ["http://localhost"]}}
@@ -126,7 +126,7 @@ def test_outlook_connection_and_import(tmp_path: Path, monkeypatch) -> None:
 
     real_client = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real_client(transport=httpx.MockTransport(provider), **kwargs))
-    with TestClient(main.app) as client:
+    with TestClient(main.app, base_url="http://localhost:8000") as client:
         client.put("/api/profile", json={"first_name": "Asha", "last_name": "Rao", "date_of_birth": "1997-05-12", "country_code": "+91", "phone_number": "9876543210", "gender": "female", "time_zone": "Asia/Kolkata"})
         assert client.post("/api/accounts/outlook/client", json={"client_id": "11111111-2222-3333-4444-555555555555"}).status_code == 200
         start = client.post("/api/accounts/outlook/start").json()["authorization_url"]
@@ -506,7 +506,7 @@ def test_existing_profile_migrates_and_age_comes_from_birth_date(tmp_path: Path)
 
 def test_profile_rejects_future_birth_date_and_invalid_phone(tmp_path: Path) -> None:
     main.repository = Repository(tmp_path / "api.db")
-    with TestClient(main.app) as client:
+    with TestClient(main.app, base_url="http://localhost:8000") as client:
         profile = {"first_name": "Asha", "last_name": "Rao", "date_of_birth": "2999-01-01",
             "country_code": "+91", "phone_number": "9876543210", "gender": "female", "time_zone": "Asia/Kolkata"}
         assert client.put("/api/profile", json=profile).status_code == 422

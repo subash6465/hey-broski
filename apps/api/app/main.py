@@ -14,12 +14,14 @@ import httpx
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile, status, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse, RedirectResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .assistant import AssistantService, ModelResponseError
 from .connectors import ConnectorService, ConnectionError
 from .config import settings
 from .credential_vault import CredentialVault
-from .mail_sync import MailSync
+from .mail_sync import MailSync, MailSyncBusy
 from .mail_vectors import MailVectorIndex
 from .repository import Repository
 from .schemas import ActionCard, ChatRequest, ChatResponse, DecisionRequest, DocumentRecord, OwnerProfileInput, GmailClientInput, OutlookClientInput, SyncPreferencesInput
@@ -51,24 +53,39 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Hey Broski API", version="0.2.0", lifespan=lifespan)
+web_base = os.getenv("HEYBROSKI_WEB_BASE_URL", "http://localhost:3000").strip().rstrip("/")
+web_origins = {"http://localhost:3000", "http://127.0.0.1:3000", web_base}
+api_hosts = ["localhost", "127.0.0.1", "host.docker.internal"]
+api_hosts += [host.strip() for host in os.getenv("HEYBROSKI_API_ALLOWED_HOSTS", "").split(",") if host.strip()]
+if any("*" in host for host in api_hosts):
+    raise ValueError("HEYBROSKI_API_ALLOWED_HOSTS accepts exact hostnames only")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
-    allow_origin_regex=r"https://.*\.(app\.github\.dev|githubpreview\.dev)",
-    allow_credentials=True,
+    allow_origins=sorted(web_origins),
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=api_hosts, www_redirect=False)
 
 
 @app.middleware("http")
-async def reject_foreign_browser_writes(request: Request, call_next):
+async def protect_local_api(request: Request, call_next):
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
         origin = request.headers.get("origin")
-        allowed = {"http://localhost:3000", "http://127.0.0.1:3000", os.getenv("HEYBROSKI_WEB_BASE_URL", "http://localhost:3000").rstrip("/")}
-        if origin and origin not in allowed:
-            return JSONResponse({"detail": "This request did not come from the local Hey Broski app"}, status_code=403)
-    return await call_next(request)
+        if (origin and origin not in web_origins) or (
+            not origin and request.headers.get("sec-fetch-site") == "cross-site"
+        ):
+            return JSONResponse({"detail": "This request did not come from the local Hey Broski app"},
+                                status_code=403, headers={"Cache-Control": "no-store"})
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+@app.exception_handler(MailSyncBusy)
+async def mailbox_busy(_: Request, error: MailSyncBusy) -> JSONResponse:
+    return JSONResponse({"detail": str(error)}, status_code=409)
 
 
 @app.get("/api/onboarding")
@@ -119,7 +136,7 @@ async def start_connection(provider: str) -> dict[str, str]:
 
 @app.get("/api/accounts/{provider}/callback")
 async def connection_callback(provider: str, state: str = "", code: str = "", error: str = "") -> RedirectResponse:
-    base = os.getenv("HEYBROSKI_WEB_BASE_URL", "http://localhost:3000").rstrip("/")
+    base = os.getenv("HEYBROSKI_WEB_BASE_URL", "http://localhost:3000").strip().rstrip("/")
     if provider not in {"gmail", "outlook"}:
         raise HTTPException(404, "Unknown mail provider")
     if error or not code:
@@ -135,12 +152,12 @@ async def connection_callback(provider: str, state: str = "", code: str = "", er
 async def disconnect_account(account_id: str) -> Response:
     if not repository.get_account(account_id):
         raise HTTPException(404, "Account not found")
-    if account_id in mail_sync._running:
-        raise HTTPException(409, "Wait for the current import to finish before disconnecting")
-    async with assistant.mail_vectors.lock:
-        await asyncio.to_thread(assistant.mail_vectors.remove_account, account_id)
-        vault.delete(f"account:{account_id}")
-        repository.delete_account(account_id)
+    with mail_sync.maintenance(account_id):
+        async with assistant.mail_vectors.lock:
+            await run_in_threadpool(repository.invalidate_mail_vectors, account_id)
+            await run_in_threadpool(assistant.mail_vectors.remove_account, account_id)
+            vault.delete(f"account:{account_id}")
+            repository.delete_account(account_id)
     return Response(status_code=204)
 
 
@@ -152,9 +169,10 @@ async def pause_sync(account_id: str) -> dict[str, str]:
     processing_only = job and job["status"] == "complete" and repository.mail_pipeline_counts(account_id, settings.embedding_model)["pending_embedding_chunks"] > 0
     if not job or job["status"] != "running" and not processing_only:
         raise HTTPException(409, "No active import or processing to pause")
-    await mail_sync.stop(account_id, "paused_processing" if processing_only else "paused")
-    async with assistant.mail_vectors.lock:
-        pass
+    with mail_sync.maintenance(account_id, allow_running=True):
+        await mail_sync.stop(account_id, "paused_processing" if processing_only else "paused")
+        async with assistant.mail_vectors.lock:
+            pass
     return {"status": "paused"}
 
 
@@ -166,9 +184,10 @@ async def cancel_sync(account_id: str) -> dict[str, str]:
     processing_only = job and job["status"] in {"complete", "paused_processing"} and repository.mail_pipeline_counts(account_id, settings.embedding_model)["pending_embedding_chunks"] > 0
     if not job or job["status"] not in {"running", "paused", "failed"} and not processing_only:
         raise HTTPException(409, "No active sync to cancel")
-    await mail_sync.stop(account_id, "canceled")
-    async with assistant.mail_vectors.lock:
-        pass
+    with mail_sync.maintenance(account_id, allow_running=True):
+        await mail_sync.stop(account_id, "canceled")
+        async with assistant.mail_vectors.lock:
+            pass
     return {"status": "canceled"}
 
 
@@ -176,12 +195,14 @@ async def cancel_sync(account_id: str) -> dict[str, str]:
 async def delete_imported_mail(account_id: str) -> Response:
     if not repository.get_account(account_id):
         raise HTTPException(404, "Account not found")
-    await mail_sync.stop(account_id, "canceled")
-    async with assistant.mail_vectors.lock:
-        await asyncio.to_thread(assistant.mail_vectors.remove_account, account_id)
-        repository.reset_sync_job(account_id, purge_mail_conversations=True)
-        repository.start_sync_job(account_id)
-        repository.set_sync_control(account_id, "canceled")
+    with mail_sync.maintenance(account_id, allow_running=True):
+        await mail_sync.stop(account_id, "canceled")
+        async with assistant.mail_vectors.lock:
+            await run_in_threadpool(repository.invalidate_mail_vectors, account_id)
+            await run_in_threadpool(assistant.mail_vectors.remove_account, account_id)
+            repository.reset_sync_job(account_id, purge_mail_conversations=True)
+            repository.start_sync_job(account_id)
+            repository.set_sync_control(account_id, "canceled")
     return Response(status_code=204)
 
 
@@ -190,16 +211,22 @@ async def save_sync_preferences(account_id: str, preferences: SyncPreferencesInp
     if not repository.get_account(account_id):
         raise HTTPException(404, "Account not found")
     previous = repository.get_sync_preferences(account_id)
-    changed = not previous or any((previous[key] != value for key, value in {
-        "history_months": preferences.history_months, "interval_hours": preferences.interval_hours,
-        "include_sent": int(preferences.include_sent)}.items()))
-    if changed and account_id in mail_sync._running:
-        raise HTTPException(409, "Wait for the current import to finish before changing sync settings")
-    result = repository.save_sync_preferences(account_id, preferences.history_months, preferences.interval_hours, preferences.include_sent)
-    if changed:
-        async with assistant.mail_vectors.lock:
-            await asyncio.to_thread(assistant.mail_vectors.remove_account, account_id)
-            repository.reset_sync_job(account_id)
+    rebuild = (
+        not previous
+        or previous["history_months"] != preferences.history_months
+        or previous["include_sent"] != preferences.include_sent
+    )
+    values = (account_id, preferences.history_months, preferences.interval_hours, preferences.include_sent)
+    with mail_sync.maintenance(account_id, allow_running=not rebuild):
+        if rebuild:
+            async with assistant.mail_vectors.lock:
+                await run_in_threadpool(repository.invalidate_mail_vectors, account_id)
+                result = await run_in_threadpool(
+                    repository.save_sync_preferences, *values, remove_vectors=assistant.mail_vectors.remove_account,
+                )
+        else:
+            result = repository.save_sync_preferences(*values)
+    if rebuild:
         mail_sync.schedule(account_id)
     return result
 
@@ -218,6 +245,7 @@ async def start_sync(account_id: str) -> dict[str, str]:
         raise HTTPException(404, "Account not found")
     if not repository.get_sync_preferences(account_id):
         raise HTTPException(409, "Choose import and sync settings first")
+    mail_sync.ensure_available(account_id)
     job = repository.get_sync_job(account_id)
     if job and job["status"] == "paused_processing":
         repository.set_sync_control(account_id, "complete")
@@ -418,19 +446,24 @@ async def delete_document(document_id: str) -> Response:
     return Response(status_code=204)
 
 
+def extract_pdf_text(payload: bytes) -> str:
+    from pypdf import PdfReader
+
+    return "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(payload)).pages)
+
+
 @app.post("/api/documents", response_model=DocumentRecord, status_code=201)
 async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
-    payload = await file.read()
+    max_bytes = 10 * 1024 * 1024
+    payload = await file.read(max_bytes + 1)
     if not payload:
         raise HTTPException(400, "The uploaded file is empty")
-    if len(payload) > 10 * 1024 * 1024:
+    if len(payload) > max_bytes:
         raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "Files are limited to 10 MB")
     content_type = file.content_type or "application/octet-stream"
     try:
         if content_type == "application/pdf" or (file.filename or "").lower().endswith(".pdf"):
-            from pypdf import PdfReader
-
-            text = "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(payload)).pages)
+            text = await asyncio.to_thread(extract_pdf_text, payload)
         elif content_type.startswith("text/") or (file.filename or "").lower().endswith((".md", ".txt", ".csv")):
             text = payload.decode("utf-8", errors="replace")
         else:
@@ -438,7 +471,7 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(422, f"Could not extract text: {exc}") from exc
+        raise HTTPException(422, "Could not extract text from the document") from exc
     if len(text.strip()) < 10:
         raise HTTPException(422, "No usable text was found in this document")
     document = repository.add_document(file.filename or "document", content_type, len(payload), text.strip())
@@ -458,4 +491,4 @@ async def list_audit() -> dict[str, Any]:
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("app.main:app", host="127.0.0.1", port=8000, reload=True, access_log=False)
